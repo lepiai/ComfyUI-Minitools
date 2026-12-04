@@ -11,16 +11,15 @@ MiniMax H3 Prompt Optimizer ComfyUI Node
 import os
 import re
 import json
-import glob
 import time
-import shutil
 import logging
-import tempfile
+import math
 import subprocess
 import folder_paths
 import numpy as np
 from PIL import Image
 import torch
+import torch.nn.functional as F
 import torchaudio
 from openai import OpenAI
 
@@ -222,11 +221,24 @@ def load_audio_file(filename, subfolder=""):
         return None
 
 
-# ====================== 视频处理（ffmpeg 解码） ======================
+# ====================== 视频处理（ffmpeg rawvideo 管道解码） ======================
+def _probe_video_size(ffmpeg, filepath, filename):
+    """用 ffmpeg 探测视频分辨率（解析 stderr 的 ", WxH"），失败返回 None。"""
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-i", filepath],
+                           capture_output=True, timeout=30)
+        m = re.search(r",\s*(\d{2,5})x(\d{2,5})", r.stderr.decode("utf-8", "ignore"))
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception as e:
+        logger.warning(f"ffmpeg probe failed for {filename}: {e}")
+    return None
+
+
 def process_video_file(filename, subfolder=""):
     """
-    用 ffmpeg 从视频文件提取帧和音轨。
-    返回: (frames_tensor [T,H,W,C] 或 None, audio_dict 或 None)
+    用 ffmpeg 解码视频：抽帧走 rawvideo 管道（无 PNG 中转，抽帧/fps/缩放单次调用全在 C 侧完成），
+    音轨用 PyAV 从原文件解码。返回 (frames_tensor [T,H,W,C] 或 None, audio_dict 或 None)。
     """
     filepath = resolve_input_file(filename, subfolder)
     if not filepath:
@@ -238,43 +250,45 @@ def process_video_file(filename, subfolder=""):
         logger.warning("ffmpeg not found, cannot decode video reference")
         return None, None
 
-    tmp_dir = tempfile.mkdtemp(prefix="h3_ref_video_")
     try:
-        # 1. 抽帧：24fps，限长 15s，PNG 序列
-        frames_pattern = os.path.join(tmp_dir, "f_%06d.png")
-        cmd_frames = [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-            "-i", filepath,
-            "-vf", f"fps={VIDEO_FPS}",
-            "-frames:v", str(VIDEO_MAX_FRAMES),
-            "-f", "image2",
-            frames_pattern,
-        ]
-        subprocess.run(cmd_frames, capture_output=True, timeout=120)
+        frames_tensor = None
+        size = _probe_video_size(ffmpeg, filepath, filename)
+        if size:
+            src_w, src_h = size
+            # 长边 > 768 时等比缩小（只缩不放），偶数对齐
+            scale = VIDEO_MAX_LONG_EDGE / max(src_w, src_h)
+            if scale < 1:
+                tw = max(2, round(src_w * scale) // 2 * 2)
+                th = max(2, round(src_h * scale) // 2 * 2)
+            else:
+                tw, th = src_w, src_h
 
-        frame_files = sorted(glob.glob(os.path.join(tmp_dir, "f_*.png")))
-        if not frame_files:
-            logger.warning(f"No frames decoded from {filename}")
-            frames_tensor = None
+            # 单次 ffmpeg 调用完成 抽帧+fps+缩放，rawvideo 管道直接输出像素
+            cmd = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-i", filepath,
+                "-vf", f"fps={VIDEO_FPS},scale={tw}:{th}",
+                "-frames:v", str(VIDEO_MAX_FRAMES),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ]
+            r = subprocess.run(cmd, capture_output=True, timeout=180)
+            frame_bytes = tw * th * 3
+            n = len(r.stdout) // frame_bytes
+            if n > 0:
+                arr = np.frombuffer(r.stdout[: n * frame_bytes], dtype=np.uint8)
+                arr = arr.reshape(n, th, tw, 3)
+                # 对齐官方 17k+5 帧网格（最少5帧）
+                if n >= 5:
+                    while n % 17 != 5:
+                        n -= 1
+                    arr = arr[:n]
+                frames_tensor = torch.from_numpy(arr.copy()).float() / 255.0
+            else:
+                logger.warning(f"No frames decoded from {filename}")
         else:
-            frames = []
-            for fp in frame_files:
-                img = Image.open(fp).convert("RGB")
-                # 长边 > 768 时等比缩小（只缩不放）
-                w, h = img.size
-                if max(w, h) > VIDEO_MAX_LONG_EDGE:
-                    scale = VIDEO_MAX_LONG_EDGE / max(w, h)
-                    img = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.LANCZOS)
-                frames.append(pil_to_tensor(img)[0])  # [H,W,C]
-            # 对齐官方 17k+5 帧网格（最少5帧）
-            n = len(frames)
-            if n >= 5:
-                while n % 17 != 5:
-                    n -= 1
-                frames = frames[:n]
-            frames_tensor = torch.stack(frames, dim=0)  # [T,H,W,C]
+            logger.warning(f"Cannot probe video size, skip frames for {filename}")
 
-        # 2. 音轨：PyAV 直接从原视频解码（无音轨返回 None）
+        # 音轨：PyAV 直接从原视频解码（无音轨返回 None）
         audio_dict = None
         try:
             audio_dict = _av_load_audio(filepath)
@@ -285,50 +299,111 @@ def process_video_file(filename, subfolder=""):
     except Exception as e:
         logger.warning(f"Failed to process video {filename}: {e}")
         return None, None
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ====================== @语法解析（含音频编号偏移） ======================
-def parse_mentions(text, video_audio_labels=None, standalone_offset=0):
+def parse_mentions(text, video_audio_labels=None, standalone_offset=0, id_maps=None):
     """
     解析 @语法为 H3 标签。
     官方标签顺序：图片 → 视频(音轨标签紧挨其视频前) → 独立音频
     即 <Audio N> 编号 = 带音轨的视频优先占用，独立音频从 N+偏移 开始。
 
+    稳定 ID 语法（优先，素材删除/重排不错位）：
+    @图[id]      -> <Picture N>（N 由 id 在图片列表中的序号决定）
+    @视频[id]    -> <Video N>
+    @音频[id]    -> <Audio N + standalone_offset>
+    @视频[id]音频 -> <Audio video_audio_labels[N]>
+
+    旧序号语法（兼容旧存档，作为 fallback）：
     @图N/@N/@picN      -> <Picture N>
     @视频N/@videoN     -> <Video N>
     @视频N音频         -> <Audio video_audio_labels[N]>
     @音频N/@audioN     -> <Audio N + standalone_offset>
+
+    id_maps: {"image": {id: ordinal}, "audio": {id: ordinal}, "video": {id: ordinal}}
+             由调用方（_run_prompt_pipeline）从 h3_materials 解析传入；为空则只走旧序号语法。
     """
     if not text:
         return text
     video_audio_labels = video_audio_labels or {}
+    id_maps = id_maps or {}
 
     result = text
 
-    # 1. 视频音轨引用（必须在视频引用之前处理）
+    # 前缀正则：中文 + 英文别名（与前端 MENTION_PREFIX 保持一致）
+    _IMG_PRE = r'(?:图|图片|pic|picture|img|image)'
+    _VID_PRE = r'(?:视频|vid|video)'
+    _AUD_PRE = r'(?:音频|音|audio|sound)'
+
+    def _ordinal_of(kind, raw_id):
+        # 按稳定 id 查序号；id 不存在则返回 None（悬空引用，交给调用方或保留原文）
+        m = id_maps.get(kind) or {}
+        return m.get(raw_id)
+
+    # 0. 稳定 ID 引用：@图[id] / @视频[id] / @音频[id]（含视频音轨 @视频[id]音频）
+    #   视频音轨 ID 引用
+    def va_id_replace(m):
+        raw_id = m.group(1)
+        num = _ordinal_of("video", raw_id)
+        if num is None:
+            return m.group(0)
+        label = video_audio_labels.get(num)
+        return f"<Audio {label}>" if label is not None else m.group(0)
+    result = re.sub(
+        rf'@(?:{_VID_PRE})\s*\[([^\]\s]+)\]\s*(?:的)?(?:音频|音轨|声音|audio|sound|Audio|Sound)',
+        va_id_replace, result,
+    )
+
+    #   独立音频 ID 引用
+    def aud_id_replace(m):
+        raw_id = m.group(1)
+        num = _ordinal_of("audio", raw_id)
+        if num is None:
+            return m.group(0)
+        return f"<Audio {num + standalone_offset}>"
+    result = re.sub(rf'@(?:{_AUD_PRE})\s*\[([^\]\s]+)\]', aud_id_replace, result)
+
+    #   视频 ID 引用
+    def vid_id_replace(m):
+        raw_id = m.group(1)
+        num = _ordinal_of("video", raw_id)
+        if num is None:
+            return m.group(0)
+        return f"<Video {num}>"
+    result = re.sub(rf'@(?:{_VID_PRE})\s*\[([^\]\s]+)\]', vid_id_replace, result)
+
+    #   图片 ID 引用（可选前缀 + 裸 @[id] 兜底）
+    def pic_id_replace(m):
+        raw_id = m.group(1)
+        num = _ordinal_of("image", raw_id)
+        if num is None:
+            return m.group(0)
+        return f"<Picture {num}>"
+    result = re.sub(rf'@(?:{_IMG_PRE})\s*\[([^\]\s]+)\]', pic_id_replace, result)
+    result = re.sub(r'@\s*\[([^\]\s]+)\]', pic_id_replace, result)
+
+    # 1. 视频音轨引用（旧序号语法，必须在视频引用之前处理）
     def va_replace(m):
         num = int(m.group(1))
         label = video_audio_labels.get(num)
         return f"<Audio {label}>" if label is not None else m.group(0)
-    result = re.sub(r'@(?:视频|video|vid|Video|Vid)(\d+)\s*(?:的)?(?:音频|音轨|声音|audio|sound|Audio|Sound)', va_replace, result)
+    result = re.sub(rf'@(?:{_VID_PRE})(\d+)\s*(?:的)?(?:音频|音轨|声音|audio|sound|Audio|Sound)', va_replace, result)
 
     # 2. 音频引用（独立音频，带偏移）
     def audio_replace(m):
         num = int(m.group(1)) + standalone_offset
         return f'<Audio {num}>'
-    result = re.sub(r'@(?:音频|audio|Audio|声音|sound|Sound)\s*(\d+)', audio_replace, result)
+    result = re.sub(rf'@(?:{_AUD_PRE})\s*(\d+)', audio_replace, result)
 
     # 3. 视频引用
     def video_replace(m):
         return f'<Video {m.group(1)}>'
-    result = re.sub(r'@(?:视频|video|Video|vid|Vid)(\d+)', video_replace, result)
+    result = re.sub(rf'@(?:{_VID_PRE})(\d+)', video_replace, result)
 
     # 4. 图片引用（可选前缀）
     def pic_replace(m):
         return f'<Picture {m.group(1)}>'
-    result = re.sub(r'@(?:图|图片|pic|picture|Picture|img|image|Image)\s*(\d+)', pic_replace, result)
+    result = re.sub(rf'@(?:{_IMG_PRE})\s*(\d+)', pic_replace, result)
 
     # 5. 裸数字引用 @N -> <Picture N>（兜底，必须在所有带前缀模式之后）
     result = re.sub(r'@\s*(\d+)', pic_replace, result)
@@ -486,7 +561,7 @@ def enforce_voice_bindings(output, bindings):
 
 # ====================== 参考角色描述处理 ======================
 def parse_reference_roles(roles_text, image_count, audio_count, video_count,
-                          video_audio_labels=None, standalone_offset=0):
+                          video_audio_labels=None, standalone_offset=0, id_maps=None):
     """
     解析用户输入的参考素材角色描述，转换为带 H3 标签的英文说明
     """
@@ -499,7 +574,7 @@ def parse_reference_roles(roles_text, image_count, audio_count, video_count,
         line = line.strip()
         if not line:
             continue
-        parsed_lines.append(parse_mentions(line, video_audio_labels, standalone_offset))
+        parsed_lines.append(parse_mentions(line, video_audio_labels, standalone_offset, id_maps))
 
     if not parsed_lines:
         return ""
@@ -1088,11 +1163,15 @@ def _merge_passthrough(raw_prompt, parsed_roles):
     return "\n\n".join(parts)
 
 
-def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, model, base_url, max_tokens=None, output_language="English", enable_thinking=False, temperature=0.7, label="H3 Studio"):
+def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, model, base_url, max_tokens=None, output_language="English", enable_thinking=False, temperature=0.7, label="H3 Studio", continuation=False, continuation_clip=None):
     """
     共享执行管线：素材加载 + @语法解析 + 百炼优化 + 幻觉标签净化 + 组装
-    供 MiniMaxH3PromptOptimizer 与 MiniMaxH3Studio 共用
+    供 MiniMaxH3PromptOptimizer / MiniMaxH3Studio / MiniMaxH3StudioPlus 共用
+    continuation: False | "anchor"（仅首帧锚定）| "full"（前段视频参考+锚定，官方 video continuation）
+    continuation_clip: ("full" 时) (tail_frames, tail_audio) 前段尾部，追加为最后一个视频参考
     """
+    if continuation is True:
+        continuation = "anchor"
     # 1. 解析一体化 widget 数据
     materials = parse_h3_materials(h3_materials)
     images_list = materials["images"]
@@ -1109,6 +1188,7 @@ def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, mo
     style_key = STYLE_KEY_MAP.get(style_preset, "general")
 
     # 2. 加载素材（图片保持原始尺寸）
+    t_load = time.time()
     img_tensors = load_single_images(images_list)          # list[[1,H,W,C] or None]
 
     video_frames = []   # [tensor or None]
@@ -1119,6 +1199,23 @@ def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, mo
         video_audios.append(audio)
 
     standalone_audios = [load_audio_file(a.get("filename", ""), a.get("subfolder", "")) for a in audios_list]
+
+    if image_count or video_count or audio_count:
+        load_secs = time.time() - t_load
+        n_img = sum(1 for t in img_tensors if t is not None)
+        n_vid = sum(1 for t in video_frames if t is not None)
+        n_aud = sum(1 for a in standalone_audios if a is not None)
+        logger.info(f"[{label}] 素材加载完成: 图片 {n_img}/{image_count}, 视频 {n_vid}/{video_count}, "
+                    f"音频 {n_aud}/{audio_count} ({load_secs:.1f}s)")
+
+    # 2.5 官方 video continuation：前段尾部（帧+音轨）追加为最后一个视频参考
+    if continuation_clip is not None and continuation_clip[0] is not None:
+        tail_frames, tail_audio = continuation_clip
+        video_frames.append(tail_frames)
+        video_audios.append(tail_audio)
+        video_count = len(video_frames)
+        logger.info(f"[{label}] 续接参考注入: 前段尾部 {tail_frames.shape[0]} 帧作为 <Video {video_count}> "
+                    f"(音轨: {'有' if tail_audio is not None else '无'})")
 
     result = {
         "mode_key": mode_key,
@@ -1133,19 +1230,36 @@ def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, mo
     tag_inventory, video_audio_labels, standalone_offset = build_tag_inventory(
         image_count, video_infos, audio_count
     )
+    # 前段视频是追加的最后一个视频参考，标签编号即 len(video_frames)
+    cont_video_num = None
+    cont_audio_num = None
+    if continuation == "full" and continuation_clip is not None and continuation_clip[0] is not None:
+        cont_video_num = len(video_frames)
+        cont_audio_num = video_audio_labels.get(cont_video_num)
 
     # 4. 解析 @语法（带偏移）
-    parsed_prompt = parse_mentions(raw_prompt_text, video_audio_labels, standalone_offset)
+    # 构建稳定 ID → 序号 映射（素材带 id 时启用，删除/重排不错位）
+    id_maps = {
+        "image": {m.get("id"): i + 1 for i, m in enumerate(images_list) if m.get("id")},
+        "audio": {m.get("id"): i + 1 for i, m in enumerate(audios_list) if m.get("id")},
+        "video": {m.get("id"): i + 1 for i, m in enumerate(videos_list) if m.get("id")},
+    }
+    parsed_prompt = parse_mentions(raw_prompt_text, video_audio_labels, standalone_offset, id_maps)
     parsed_roles = parse_reference_roles(
         roles_text, image_count, audio_count, video_count,
-        video_audio_labels, standalone_offset
+        video_audio_labels, standalone_offset, id_maps
     )
 
     raw_prompt = parsed_prompt.strip()
 
     # 5. 没有 API Key 或提示词为空：直接透传（拼入素材角色定义，保证无 LLM 时信息不丢失）
     if not api_key or not api_key.strip():
+        logger.info(f"[{label}] LLM 未配置，跳过 API 调用，直接透传提示词")
         passthrough = _merge_passthrough(raw_prompt, parsed_roles)
+        if cont_video_num:
+            aud_note = f" and <Audio {cont_audio_num}> is its soundtrack" if cont_audio_num else ""
+            passthrough += (f"\n\n[Continuation: <Video {cont_video_num}> is the previous segment's video{aud_note}; "
+                            f"the target video continues seamlessly from where <Video {cont_video_num}> ends.]")
         result.update({
             "prompt": passthrough,
             "description": passthrough, "soundscape": "", "music": "",
@@ -1170,6 +1284,10 @@ def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, mo
         image_count, audio_count, video_count,
         parsed_roles, tag_inventory, binding_directive
     )
+
+    # 6.1 续接模式指令（anchor=仅首帧锚定；full=官方 video continuation 组合任务）
+    if continuation:
+        user_prompt += "\n\n" + _build_continuation_directive(continuation, cont_video_num, cont_audio_num)
 
     output = call_bailian(api_key, base_url, model, system_prompt, user_prompt, max_tokens=max_tokens, label=label, enable_thinking=enable_thinking, temperature=temperature)
 
@@ -1332,6 +1450,130 @@ def duration_to_length(duration):
     return n
 
 
+# ====================== 长视频续接（官方 video continuation） ======================
+def _continuation_tail_clip(frames, audio, max_frames):
+    """
+    前段视频切尾作为 Ref2VA 视频参考。
+    官方 ReferenceToVideo 对超长参考是截头部（frames[:frame_count]），续接恰恰需要尾部，
+    因此必须在此预切：取尾部 min(n, max_frames) 帧并向下对齐 17k+5 网格（官方要求参考至少5帧）。
+    音轨同步切尾至对应时长。返回 (tail_frames, tail_audio)，前段不足5帧时返回 (None, None)。
+    """
+    if frames is None or frames.shape[0] < 5:
+        return None, None
+    n = frames.shape[0]
+    take = min(n, max_frames)
+    while take >= 5 and take % 17 != 5:
+        take -= 1
+    if take < 5:
+        return None, None
+    tail_frames = frames[n - take:]
+    tail_audio = None
+    if audio is not None and audio.get("waveform") is not None:
+        wav = audio["waveform"]
+        sr = audio.get("sample_rate", AUDIO_SAMPLE_RATE)
+        samples = int(round(take / VIDEO_FPS * sr))
+        if 0 < samples < wav.shape[-1]:
+            tail_audio = {"waveform": wav[..., -samples:].contiguous(), "sample_rate": sr}
+        elif samples >= wav.shape[-1]:
+            tail_audio = audio
+    return tail_frames, tail_audio
+
+
+def _seconds_to_grid_frames(seconds):
+    """秒 -> 不超过该秒数的最大 17k+5 网格帧数（向下对齐，最少5帧）"""
+    n = max(5, int(round(seconds * VIDEO_FPS)))
+    while n >= 5 and n % 17 != 5:
+        n -= 1
+    return max(5, n)
+
+
+def _est_video_ref_tokens(n_frames, width, height):
+    """估算视频参考注入的 packed token 数（每 latent 帧 (h/32)*(w/32) 个 token）"""
+    lt = 2 if n_frames <= 5 else ((n_frames - 5) // 17) * 5 + 2
+    return lt * max(1, height // 32) * max(1, width // 32)
+
+
+def _downscale_ref_frames(frames, area_ratio):
+    """
+    按面积比降低续接参考帧分辨率（只降不升），宽高各乘 sqrt(area_ratio) 后对齐32网格。
+    官方 ReferenceToVideo 对小于适配画布的参考原样通过（只缩不放），低清参考属训练内用法；
+    收益是双通道的：DiT 参考块 token 与 Qwen 文本条件里的 2fps 采样帧 vision token 同步减少，
+    两条路径的 token 每步采样都参与 attention。细节保真由全分辨率首帧锚定兜底。
+    """
+    if frames is None or area_ratio >= 1.0:
+        return frames
+    h, w = int(frames.shape[1]), int(frames.shape[2])
+    s = math.sqrt(area_ratio)
+    tw = max(32, round(w * s / 32) * 32)
+    th = max(32, round(h * s / 32) * 32)
+    if tw >= w and th >= h:
+        return frames
+    x = frames.permute(0, 3, 1, 2)
+    x = F.interpolate(x, size=(th, tw), mode="bicubic", antialias=True)
+    x = x.clamp(0.0, 1.0)
+    return x.permute(0, 2, 3, 1).contiguous()
+
+
+_TIER_NUM_RE = re.compile(r"[-+]?\d*\.?\d+")
+
+
+def _parse_tier_value(value, lo, hi, default, label):
+    """
+    解析三档拨盘输入（STRING）。前端下拉的档位标签形如 "中 · 1s（22帧）"，
+    数值是标签中第一个数字；兼容旧工作流保存的纯数字（"1.0"/"0.35"）与空串。
+    """
+    s = str(value).strip() if value is not None else ""
+    m = _TIER_NUM_RE.search(s)
+    if not m:
+        if s:
+            logger.warning(f"[H3 Studio Plus] {label}={value!r} 无法解析，按默认 {default} 处理")
+        return default
+    try:
+        return min(hi, max(lo, float(m.group(0))))
+    except ValueError:
+        return default
+
+
+def _build_continuation_directive(kind, video_num=None, audio_num=None):
+    """
+    续接模式 LLM 指令。
+    anchor = 仅首帧锚定（H3 Studio 基础续接）；
+    full = 官方 [video continuation + keyframe completion] 组合任务：
+           前段视频已作为 <Video N> 参考（含音轨 <Audio K>）注入 Ref2VA。
+    """
+    if kind == "anchor":
+        return ("CONTINUATION MODE: The first frame of this video is anchored to the last frame of "
+                "the previous segment. Write the description as a seamless continuation: start exactly "
+                "from the anchored pose and composition, keep character identity, clothing, lighting, and "
+                "camera style consistent with the previous segment, and do NOT re-establish the scene from "
+                "scratch or add any transition.")
+
+    lines = [
+        "CONTINUATION MODE (official task type: video continuation + keyframe completion):",
+        f"- <Video {video_num}> is the previously generated video segment this target video continues from. "
+        f"Its ending frames show the exact moment this segment must resume.",
+        f"- In subject_definitions, write '<Video {video_num}> is the source video the target video continues "
+        f"from.' and define every returning character, costume, and environment as <Subject N> entries whose "
+        f"appearance comes from <Video {video_num}>.",
+    ]
+    if audio_num:
+        lines.append(
+            f"- <Audio {audio_num}> is the synchronized soundtrack of <Video {video_num}>: continue its audible "
+            f"characteristics (ambience, music, voice character) naturally into the new segment, citing it as an "
+            f"audio reference rather than copying the signal."
+        )
+    lines += [
+        "- The summary field MUST begin with the task-type prefix '[video continuation + keyframe completion]'.",
+        f"- In retention_analysis, mark each returning <Subject N> and the <Video {video_num}> continuation "
+        f"relationship as fully_preserved.",
+        f"- In detailed_description, resume exactly from <Video {video_num}>'s final state: the first frame is "
+        f"hard-anchored to its last frame, so begin at that precise pose, composition, and lighting. Keep identity, "
+        f"clothing, camera style, and pacing consistent with <Video {video_num}>. Do NOT re-establish the scene "
+        f"from scratch, add any transition, flashback, or recap of earlier events.",
+    ]
+    return "\n".join(lines)
+
+
 class MiniMaxH3Studio:
     """
     一体化节点：素材上传 + 提示词优化 + 官方 H3 conditioning/latent 生成
@@ -1357,6 +1599,7 @@ class MiniMaxH3Studio:
                 "audio_vae": ("VAE", {"tooltip": "Ref2VA 模式包含音频素材时必填"}),
                 "ref_image_size": (["match", "max"], {"default": "match", "tooltip": "仅 Ref2VA 模式生效：match=适配生成分辨率，max=2048短边最佳保真"}),
                 "llm_config": ("H3_LLM_CONFIG",),
+                "prev_video_frames": ("IMAGE", {"tooltip": "长视频续接：连接上一段视频的 VAE Decode 图像输出，自动取其最后一帧锚定为本段首帧，实现分段生成拼接（各段分辨率需一致）"}),
             }
         }
 
@@ -1373,10 +1616,12 @@ class MiniMaxH3Studio:
     """
 
     def run(self, clip, vae, h3_materials, mode, style_preset, duration, width, height, output_language="English",
-            audio_vae=None, ref_image_size="match", llm_config=None):
+            audio_vae=None, ref_image_size="match", llm_config=None, prev_video_frames=None):
         # 1. 共享管线：素材加载 + 百炼优化 + 组装 H3 提示词
         api_key, model, base_url, max_tokens, enable_thinking, temperature = _resolve_llm_config(llm_config)
-        result = _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, model, base_url, max_tokens, output_language, enable_thinking, temperature)
+        result = _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, model, base_url, max_tokens,
+                                      output_language, enable_thinking, temperature,
+                                      continuation=prev_video_frames is not None)
 
         h3_prompt = (result.get("prompt") or "").strip()
         if not h3_prompt:
@@ -1386,7 +1631,8 @@ class MiniMaxH3Studio:
         length = duration_to_length(duration)
         logger.info(f"[H3 Studio] mode={mode_key} length={length} frames ({length / VIDEO_FPS:.2f}s)")
 
-        # 2. 按 mode 路由到官方节点
+        # 2. 按 mode 路由到官方节点（含模型加载/文本编码/参考素材 VAE 编码）
+        t_prep = time.time()
         if mode_key == "Ref2VA":
             has_audio = any(a is not None for a in result["video_audios"]) or \
                         any(a is not None for a in result["standalone_audios"])
@@ -1438,4 +1684,290 @@ class MiniMaxH3Studio:
 
         # 3. 解包官方 NodeOutput（.args = (conditioning, latent)）
         cond, latent = out.args
+        logger.info(f"[H3 Studio] 生成准备完成: conditioning + latent ({time.time() - t_prep:.1f}s)")
+
+        # 4. 长视频续接：上一段末帧锚定为本段首帧（复用官方 AddGuide 节点）
+        if prev_video_frames is not None and prev_video_frames.shape[0] > 0:
+            guide_cls = _get_official_h3_node("MiniMaxH3AddGuide")
+            guide_out = guide_cls.execute(positive=cond, latent=latent, frame_idx=0, vae=vae,
+                                          image=prev_video_frames[-1:])
+            cond = guide_out.args[0]
+            logger.info("[H3 Studio] 续接锚定: 上一段末帧已锚定为本段首帧 (frame 0)")
+
         return (cond, latent, h3_prompt)
+
+
+class MiniMaxH3StudioPlus(MiniMaxH3Studio):
+    """
+    H3 Studio 续接增强版：官方 [video continuation + keyframe completion] 组合模式。
+    连接前段视频后：
+    1. 前段尾部（帧+音轨，自动切尾对齐）作为 <Video N> 参考注入 Ref2VA —— 模型看得见前段完整运动与音频上下文
+    2. LLM 按官方续接任务类型生成提示词（summary 前缀、subject_definitions、retention_analysis 全套）
+    3. 前段末帧经官方 AddGuide 像素级锚定为本段首帧 —— 衔接处硬保证
+    未连接前段视频时，行为与 H3 Studio 完全一致。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        types = super().INPUT_TYPES()
+        types["optional"]["prev_video_frames"] = (
+            "IMAGE",
+            {"tooltip": "长视频续接（官方 video continuation）：连接上一段的 VAE Decode 图像输出。"
+                        "尾部帧+音轨将作为 <Video N> 参考注入 Ref2VA，末帧同时锚定为本段首帧。"
+                        "连接后自动强制 Ref2VA 模式，建议各段分辨率一致"},
+        )
+        types["optional"]["prev_audio"] = (
+            "AUDIO",
+            {"tooltip": "上一段音轨（VAEDecodeAudio 输出，可选）：连接后作为 <Audio N> 参考，"
+                        "本段音轨按官方 audio reference 语义自然延续（不再从静音重新开始）。"
+                        "连接时需同时连接 audio_vae"},
+        )
+        types["optional"]["prev_ref_seconds"] = (
+            "STRING",
+            {"default": "中 · 1s（22帧）", "multiline": False,
+             "tooltip": "续接参考时长（三档下拉，控制的是前段尾部多少秒作为 <Video N> 参考注入）："
+                        "高=2s（39帧）/ 中=1s（22帧）/ 低=0.5s（5帧）。"
+                        "值越大续接上下文（运动/音轨）越完整，但参考token随帧数线性增长、"
+                        "采样显存近似平方增长。旧工作流的纯数字值（如1.0）仍有效；"
+                        "实际帧数向下对齐17k+5网格，且不超过本段时长。仅影响续接参考，不影响上传素材"},
+        )
+        types["optional"]["prev_ref_scale"] = (
+            "STRING",
+            {"default": "中 · 0.5（半面积）", "multiline": False,
+             "tooltip": "续接参考分辨率（三档下拉，仅作用于续接参考的低清化）："
+                        "高=1.0 原分辨率 / 中=0.5 半面积 / 低=0.35 约0.4MP。"
+                        "官方只缩不放、属训练内用法；DiT参考token与Qwen视觉token双通道减少。"
+                        "首帧锚定始终全分辨率，视觉细节由锚定兜底、参考负责运动/音频上下文。"
+                        "旧工作流的纯数字值（如0.35）仍有效；不影响上传素材"},
+        )
+        # 原生提示词/角色定义输入框（可右键 Convert to input 从其他节点接入文本）。
+        # 必须放在 optional 末尾：widgets_values 按位置映射，追加不改变旧控件的索引，
+        # 旧工作流加载后新控件保持默认值而不错位。
+        types["optional"]["user_prompt"] = (
+            "STRING",
+            {"default": "", "multiline": True,
+             "placeholder": "描述你的视频创意，支持 @图N / @音N / @视N 标签…",
+             "tooltip": "提示词（ComfyUI 原生文本框，可右键转换为输入端口）。"
+                        "填写后优先生效；留空时回退读取素材面板 JSON 内的旧提示词（兼容旧工作流，"
+                        "加载旧工作流时会自动把旧值迁移到此处）"},
+        )
+        types["optional"]["role_definitions"] = (
+            "STRING",
+            {"default": "", "multiline": True,
+             "placeholder": "如：\n图1：女主角，保留面部特征\n图2：白色连衣裙\n音频1：配音声线",
+             "tooltip": "素材角色定义（ComfyUI 原生文本框，可右键转换为输入端口，仅全能参考模式生效）。"
+                        "填写后优先生效；留空时回退读取素材面板 JSON 内的旧角色定义"},
+        )
+        return types
+
+    DESCRIPTION = """
+    MiniMax H3 Studio Plus（续接增强版）
+    未连接前段视频 = H3 Studio 完整功能。
+    连接前段视频后自动启用官方续接组合模式：
+    [video continuation + keyframe completion]
+    1. 前段尾部帧+音轨作为 <Video N>/<Audio N> 参考注入 Ref2VA
+    2. LLM 按官方续接任务类型生成六段式提示词
+    3. 前段末帧经 AddGuide 锚定为本段首帧
+    工作流：Plus1 → KSampler1 → VAE Decode1 → Plus2.prev_video_frames
+    （可选：同一 LATENT → VAEDecodeAudio → Plus2.prev_audio 实现音轨延续）
+
+    显存提示：续接参考每步采样都参与 attention，token 随参考秒数线性增长、
+    采样开销近似平方增长。两个三档下拉（前端渲染为下拉，后端兼容纯数字旧值）：
+    - prev_ref_seconds 参考时长：高=2s(39帧) / 中=1s(22帧，默认) / 低=0.5s(5帧)
+    - prev_ref_scale 参考分辨率：高=1.0原样 / 中=0.5半面积(默认) / 低=0.35约0.4MP
+    两参数仅控制前段尾部参考（<Video N>），不影响上传素材；首帧锚定始终全分辨率。
+    显存紧张推荐 中+中 或 中+低（参考开销约 +4k / +2.8k tokens @1344x768源）。
+    """
+
+    def run(self, clip, vae, h3_materials, mode, style_preset, duration, width, height, output_language="English",
+            audio_vae=None, ref_image_size="match", llm_config=None, prev_video_frames=None, prev_audio=None,
+            prev_ref_seconds="中 · 1s（22帧）", prev_ref_scale="中 · 0.5（半面积）",
+            user_prompt="", role_definitions=""):
+        # 0. 原生文本框优先：user_prompt/role_definitions 非空时覆盖素材面板 JSON 内的旧值
+        #    （旧工作流提示词存在 JSON 里；新前端已把输入迁到原生 widget，JSON 仅作回退镜像）
+        if (user_prompt and user_prompt.strip()) or (role_definitions and role_definitions.strip()):
+            m = parse_h3_materials(h3_materials)
+            if user_prompt and user_prompt.strip():
+                m["prompt"] = user_prompt
+            if role_definitions and role_definitions.strip():
+                m["roles"] = role_definitions
+            h3_materials = json.dumps(m, ensure_ascii=False)
+
+        # 1. 续接参考准备：前段尾部切 clip（三档下拉控制，向下对齐17k+5网格，不超过本段时长）
+        # STRING+标签解析：后端combo会硬校验"Value not in list"导致旧工作流纯数字值报错，
+        # 故保持STRING由前端JS渲染下拉，解析取标签首个数字并兼容纯数字/空串
+        ref_seconds = _parse_tier_value(prev_ref_seconds, 0.0, 5.0, 1.0, "prev_ref_seconds")
+        ref_scale = _parse_tier_value(prev_ref_scale, 0.1, 1.0, 1.0, "prev_ref_scale")
+
+        length = duration_to_length(duration)
+        continuation_clip = None
+        cont_kind = False
+        if prev_video_frames is not None and prev_video_frames.shape[0] > 0:
+            if ref_seconds > 0:
+                ref_budget = min(_seconds_to_grid_frames(ref_seconds), length)
+                tail_frames, tail_audio = _continuation_tail_clip(prev_video_frames, prev_audio, ref_budget)
+                if tail_frames is not None:
+                    if tail_audio is not None and audio_vae is None:
+                        raise RuntimeError(
+                            "前段音轨续接需要连接 audio_vae 输入（音频参考编码需要 Audio VAE）"
+                        )
+                    tail_frames = _downscale_ref_frames(tail_frames, ref_scale)
+                    continuation_clip = (tail_frames, tail_audio)
+                    cont_kind = "full"
+                    est = _est_video_ref_tokens(tail_frames.shape[0], int(tail_frames.shape[2]), int(tail_frames.shape[1]))
+                    logger.info(f"[H3 Studio Plus] 续接参考: 前段尾部 {tail_frames.shape[0]} 帧 "
+                                f"({tail_frames.shape[0] / VIDEO_FPS:.2f}s) "
+                                f"{int(tail_frames.shape[2])}x{int(tail_frames.shape[1])} "
+                                f"≈ +{est} DiT tokens "
+                                f"(ref_seconds={ref_seconds}s, ref_scale={ref_scale}, 本段 {length} 帧)")
+                    if est > 20000:
+                        logger.warning("[H3 Studio Plus] 续接参考 token 较多，采样显存近似平方增长；"
+                                       "若跑不动请调低 prev_ref_seconds 或调低 prev_ref_scale（0=仅首帧锚定，最省显存）")
+                else:
+                    logger.warning("[H3 Studio Plus] 前段视频不足5帧，无法注入视频参考，退化为仅首帧锚定")
+                    cont_kind = "anchor"
+            else:
+                logger.info("[H3 Studio Plus] prev_ref_seconds=0，续接参考注入已关闭，仅首帧锚定（轻量模式）")
+                cont_kind = "anchor"
+
+        # 2. 官方 video continuation 是 Ref2VA 原生任务，视频参考只有 Ref2VA 路径能消费
+        if cont_kind == "full" and MODE_KEY_MAP.get(mode) != "Ref2VA":
+            logger.info("[H3 Studio Plus] 已连接前段视频，模式强制切换为 Ref2VA（官方 video continuation 任务）")
+            mode = next(s for s in MODE_OPTIONS if MODE_KEY_MAP.get(s) == "Ref2VA")
+
+        # 3. 共享管线：素材加载 + 前段尾部追加为 <Video N> + LLM 续接指令 + 提示词组装
+        api_key, model, base_url, max_tokens, enable_thinking, temperature = _resolve_llm_config(llm_config)
+        result = _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, model, base_url, max_tokens,
+                                      output_language, enable_thinking, temperature,
+                                      continuation=cont_kind, continuation_clip=continuation_clip,
+                                      label="H3 Studio Plus")
+
+        h3_prompt = (result.get("prompt") or "").strip()
+        if not h3_prompt:
+            raise RuntimeError("提示词为空：请在提示词输入框中描述视频创意")
+
+        mode_key = result["mode_key"]
+        logger.info(f"[H3 Studio Plus] mode={mode_key} length={length} frames ({length / VIDEO_FPS:.2f}s)")
+
+        # 官方 Ref2VA 训练约束：视频参考 ≤3 段、总时长 ≤15s，超出仅警告不阻断
+        n_ref_videos = sum(1 for f in result["video_frames"] if f is not None)
+        if n_ref_videos > 3:
+            logger.warning(f"[H3 Studio Plus] 视频参考共 {n_ref_videos} 段（含前段），超过官方 Ref2VA 上限 3 段，效果可能下降")
+        ref_secs = sum(f.shape[0] for f in result["video_frames"] if f is not None) / VIDEO_FPS
+        if ref_secs > VIDEO_MAX_SECONDS + 1e-6:
+            logger.warning(f"[H3 Studio Plus] 视频参考总时长 {ref_secs:.1f}s 超过官方 15s 上限，效果可能下降")
+
+        # 4. 按 mode 路由到官方节点（含模型加载/文本编码/参考素材 VAE 编码）
+        t_prep = time.time()
+        if mode_key == "Ref2VA":
+            has_audio = any(a is not None for a in result["video_audios"]) or \
+                        any(a is not None for a in result["standalone_audios"])
+            if has_audio and audio_vae is None:
+                raise RuntimeError(
+                    "Ref2VA 模式包含音频素材，需要连接 audio_vae 输入"
+                )
+
+            ref_images = {f"ref_image_{i + 1}": t for i, t in enumerate(result["img_tensors"]) if t is not None}
+            # 前段尾部已在管线中追加为最后一个视频参考，此处顺序即 用户视频1..N → 前段 N+1
+            ref_videos = {}
+            ref_video_audios = {}
+            for i, frames in enumerate(result["video_frames"]):
+                if frames is None:
+                    continue
+                ref_videos[f"ref_video_{i + 1}"] = frames
+                audio = result["video_audios"][i]
+                if audio is not None:
+                    ref_video_audios[f"ref_video_audio_{i + 1}"] = audio
+            ref_audios = {f"ref_audio_{i + 1}": a for i, a in enumerate(result["standalone_audios"]) if a is not None}
+
+            cls = _get_official_h3_node("MiniMaxH3ReferenceToVideo")
+            out = cls.execute(
+                clip=clip, vae=vae, audio_vae=audio_vae, prompt=h3_prompt,
+                width=width, height=height, length=length, ref_image_size=ref_image_size,
+                ref_images=ref_images or None, ref_videos=ref_videos or None,
+                ref_video_audios=ref_video_audios or None, ref_audios=ref_audios or None,
+            )
+        else:
+            tensors = result["img_tensors"]
+
+            def pick(idx):
+                return tensors[idx] if idx < len(tensors) else None
+
+            first_frame = last_frame = None
+            if mode_key == "I2VA":
+                first_frame = pick(0)
+            elif mode_key == "FL2VA":
+                first_frame = pick(0)
+                last_frame = pick(1)
+            elif mode_key == "L2VA":
+                last_frame = pick(0)
+
+            cls = _get_official_h3_node("MiniMaxH3ImageToVideo")
+            out = cls.execute(
+                clip=clip, vae=vae, prompt=h3_prompt,
+                width=width, height=height, length=length,
+                first_frame=first_frame, last_frame=last_frame,
+            )
+
+        cond, latent = out.args
+        logger.info(f"[H3 Studio Plus] 生成准备完成: conditioning + latent ({time.time() - t_prep:.1f}s)")
+
+        # 5. 首帧像素级锚定：官方组合任务 keyframe completion 的锚定半边
+        if prev_video_frames is not None and prev_video_frames.shape[0] > 0:
+            guide_cls = _get_official_h3_node("MiniMaxH3AddGuide")
+            guide_out = guide_cls.execute(positive=cond, latent=latent, frame_idx=0, vae=vae,
+                                          image=prev_video_frames[-1:])
+            cond = guide_out.args[0]
+            logger.info("[H3 Studio Plus] 续接锚定: 上一段末帧已锚定为本段首帧 (frame 0)")
+
+        return (cond, latent, h3_prompt)
+
+# 分段视频合成
+
+class MultiVideoBatchConcat:
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {},
+            "optional": {
+                "seg_1": ("IMAGE",),
+                "seg_2": ("IMAGE",),
+                "seg_3": ("IMAGE",),
+                "seg_4": ("IMAGE",),
+                "seg_5": ("IMAGE",),
+                "seg_6": ("IMAGE",),
+                "seg_7": ("IMAGE",),
+                "seg_8": ("IMAGE",),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("full_video_batch",)
+    FUNCTION = "concat_segments"
+    CATEGORY = "MiniTools"
+
+    def concat_segments(self,**kwargs):
+        seg_list = []
+        # 严格按 seg_1 ~ seg_8 顺序读取，空端口自动跳过
+        for key in sorted(kwargs.keys()):
+            tensor = kwargs[key]
+            if tensor is not None:
+                seg_list.append(tensor)
+
+        if len(seg_list) == 0:
+            raise ValueError("[MultiVideoBatchConcat] 至少接入1路IMAGE帧")
+
+        # 分辨率校验
+        ref_h, ref_w = seg_list[0].shape[1], seg_list[0].shape[2]
+        total_frames = 0
+        for idx, batch in enumerate(seg_list):
+            h,w = batch.shape[1], batch.shape[2]
+            frame_cnt = batch.shape[0]
+            total_frames += frame_cnt
+            if h != ref_h or w != ref_w:
+                raise ValueError(f"【片段{idx+1}】分辨率不匹配！基准 H:{ref_h},W:{ref_w}，当前 H:{h},W:{w}")
+            print(f"[MultiVideoBatchConcat] 片段{idx+1} | 帧数：{frame_cnt}")
+
+        full_batch = torch.cat(seg_list, dim=0)
+        print(f"[MultiVideoBatchConcat] ✅合并完成，总帧数：{full_batch.shape[0]}")
+        return (full_batch,)

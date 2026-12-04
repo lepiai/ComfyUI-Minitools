@@ -6,9 +6,9 @@ from hashlib import md5
 # 百度翻译api 免费申请地址：https://api.fanyi.baidu.com/
 
 # ----------需要修改成自己的appid和密钥------------
-appid = 'xxxxxx'  # appid
+appid = '20230822001789253'  # appid
 
-secretKey = 'xxxxx'  # 密钥 
+secretKey = 'cGnWCbBO7RhvywARzpn4'  # 密钥 
 #------------------------------------------------
 
 def make_md5(s, encoding='utf-8'):

@@ -12,7 +12,8 @@ logger = logging.getLogger(__name__)
 
 # ----------需要修改成自己的appid和密钥------------
 appid = '20230822001789253'  # appid
-secretKey = '2QNvFYLX1JdcuomtdrGs'  # 密钥 
+
+secretKey = 'cGnWCbBO7RhvywARzpn4'  # 密钥 
 #------------------------------------------------
 
 def make_md5(s, encoding='utf-8'):
