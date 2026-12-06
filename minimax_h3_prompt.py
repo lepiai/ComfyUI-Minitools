@@ -43,6 +43,11 @@ THINK_BUDGET = 8192        # 思考模式推理 token 补偿预算（自动加�
 MAX_TOKENS_CEILING = 65536 # max_tokens 绝对上限（与 LLM Config 节点一致）
 TIMEOUT = 180         # 流式读超时：慢模型（如 27B）推理停顿可能 >60s，给足余量
 STREAM_TIMEOUT = 120  # 流式连接建立超时
+# 生成失控防御阈值（无句末标点的连续字符数）
+RUNAWAY_SENTENCE_LIMIT = 1500  # 后处理：单段超过该长度无句末标点即截断
+RUNAWAY_STREAM_LIMIT = 2000    # 流式：连续这么长无句末标点立即断流
+# 注意：不要用 presence_penalty / frequency_penalty 治 qwen3.x-omni 的失控。
+# presence_penalty 鼓励引入新 token，在该模型上会把「无限扩展」推得更远。
 
 OUTPUT_LANG_OPTIONS = ["English", "中文"]
 
@@ -769,6 +774,7 @@ def call_bailian(api_key, base_url, model, system_prompt, user_prompt, max_token
     - chunk 间隙检查 ComfyUI 中断信号
     - enable_thinking=False 时通过 extra_body 关闭思考模式（Qwen3 系列）
     - temperature < 0 时不发送 temperature 参数
+    - 流式熔断：连续过长无句末标点即提前断流，防止运行扩展失控吃满 max_tokens
     - 错误自愈：模型不支持某个参数（如 kimi-k3 不支持 temperature）时，
       自动移除该参数并立即重试，不消耗重试次数
     - 返回完整拼接结果（与之前非流式一致）
@@ -822,6 +828,9 @@ def call_bailian(api_key, base_url, model, system_prompt, user_prompt, max_token
             next_milestone = 200
             think_count = 0
             next_think_milestone = 200
+            since_sentence_end = 0   # 连续无句末标点的字符数
+            prev_char = ""
+            runaway_stopped = False
 
             for chunk in stream:
                 # 检查中断
@@ -842,8 +851,23 @@ def call_bailian(api_key, base_url, model, system_prompt, user_prompt, max_token
                         print(f"[{label}] 思考中... {think_count} tokens ({elapsed:.0f}s)")
                         next_think_milestone += 200
                 if delta and delta.content:
-                    chunks.append(delta.content)
+                    piece = delta.content
+                    chunks.append(piece)
                     token_count += 1
+                    # 流式熔断：连续过长无句末标点 = 生成失控，立即断流，不再吃 max_tokens
+                    for idx, ch in enumerate(piece):
+                        is_end = ch in '.!?。！？\n'
+                        if ch == '.':
+                            nxt = piece[idx + 1] if idx + 1 < len(piece) else ""
+                            if prev_char.isdigit() or nxt.isdigit():
+                                is_end = False  # 小数点不算句末
+                        since_sentence_end = 0 if is_end else since_sentence_end + 1
+                        prev_char = ch
+                    if since_sentence_end > RUNAWAY_STREAM_LIMIT:
+                        runaway_stopped = True
+                        print(f"[{label}] 流式熔断：连续 {since_sentence_end} 字符无句末标点，疑似生成失控，提前停止生成")
+                        stream.close()
+                        break
                     if token_count >= next_milestone:
                         elapsed = time.time() - start_time
                         print(f"[{label}] 生成中... {token_count} tokens ({elapsed:.0f}s)")
@@ -854,7 +878,8 @@ def call_bailian(api_key, base_url, model, system_prompt, user_prompt, max_token
 
             if content:
                 think_note = f"，思考 {think_count} tokens" if think_count else ""
-                print(f"[{label}] 生成完成：{len(content)} 字符，约 {token_count} tokens{think_note}，耗时 {elapsed:.0f}s")
+                guard_note = "，已流式熔断" if runaway_stopped else ""
+                print(f"[{label}] 生成完成：{len(content)} 字符，约 {token_count} tokens{think_note}{guard_note}，耗时 {elapsed:.0f}s")
                 return content
             last_err = "API 返回空内容"
             print(f"[{label}] 第 {attempt + 1}/{MAX_RETRIES} 次失败（{elapsed:.0f}s）: {last_err}")
@@ -964,6 +989,95 @@ def sanitize_output_tags(text, image_count, video_count, audio_total):
         logger.warning(f"已移除 LLM 幻觉出的无效参考标签: {sorted(set(removed))}")
 
     return text, removed
+
+
+# ====================== 生成失控截断 ======================
+_SENT_END_RE = re.compile(r'(?<!\d)[.!?。！？](?!\d)|\n')
+
+
+def truncate_runaway_generation(text, limit=RUNAWAY_SENTENCE_LIMIT):
+    """
+    截断「无限扩展」式生成失控：某段超过 limit 字符仍无句末标点，
+    说明模型已进入词链堆砌，从该段起点截断到最近的次级断点。
+    返回 (文本, 截断字符数)。不改写正常内容。
+    """
+    if not text:
+        return text, 0
+
+    last_end = -1
+    runaway_start = None
+    for m in _SENT_END_RE.finditer(text):
+        if m.start() - last_end > limit:
+            runaway_start = last_end + 1
+            break
+        last_end = m.end()
+    if runaway_start is None and len(text) - last_end - 1 > limit:
+        runaway_start = last_end + 1
+    if runaway_start is None:
+        return text, 0
+
+    segment = text[runaway_start:]
+    cut_in = 0
+    for pattern in (r'\s[—–;；,，]\s', r'\s[-]\s', r'[,，;；]'):
+        m = re.search(pattern, segment[:limit])
+        if m:
+            cut_in = m.end()
+            break
+    new_text = text[:runaway_start + cut_in].rstrip()
+    return new_text, len(text) - len(new_text)
+
+
+# ====================== 退化重复截断 ======================
+# 只处理「连续重复」这一种退化形态：保留第一次出现的内容，从第二次开始截断。
+# 不改写正常文案，也不限制 shot 数量或每 shot 句数。
+_SENT_UNIT_RE = re.compile(r'[^.!?。！？；;]+[.!?。！？；;]+\s*')
+_BLOCK_UNIT_RE = re.compile(r'.*?(?:\n\s*\n|\Z)', re.DOTALL)
+
+
+def _norm_repeat_unit(unit):
+    """归一化单元用于比对：去掉空白、大小写、shot 编号和时间码差异。"""
+    s = re.sub(r'\s+', '', unit).lower()
+    s = re.sub(r'\[?shot\s*\d+\]?', '', s)
+    s = re.sub(r'at\d{1,2}:\d{2}(?:\.\d+)?', '', s)
+    return s
+
+
+def _cut_consecutive_duplicates(text, unit_re, min_len):
+    """找到第一个与前一单元重复的单元，从它开始截断，返回 (文本, 截断点)。"""
+    spans = []
+    pos = 0
+    for m in unit_re.finditer(text):
+        if m.end() <= pos:
+            continue
+        spans.append((pos, m.end(), text[pos:m.end()]))
+        pos = m.end()
+    if pos < len(text):
+        spans.append((pos, len(text), text[pos:]))
+
+    prev_norm = None
+    for start, _end, unit in spans:
+        norm = _norm_repeat_unit(unit)
+        if len(norm) < min_len:
+            prev_norm = None
+            continue
+        if prev_norm is not None and norm == prev_norm:
+            return text[:start].rstrip(), start
+        prev_norm = norm
+    return text, 0
+
+
+def truncate_degenerate_repetition(text):
+    """
+    LLM 退化重复的后处理防御：先按段落、再按句子检测连续重复单元。
+    返回 (文本, 被截断的字符数)。只砍重复尾巴，不改写正文内容。
+    """
+    if not text:
+        return text, 0
+    for unit_re, min_len in ((_BLOCK_UNIT_RE, 60), (_SENT_UNIT_RE, 24)):
+        text, cut_at = _cut_consecutive_duplicates(text, unit_re, min_len)
+        if cut_at:
+            return text, cut_at
+    return text, 0
 
 
 # ====================== 结果解析 ======================
@@ -1305,6 +1419,16 @@ def _run_prompt_pipeline(h3_materials, mode, style_preset, duration, api_key, mo
     output, removed_tags = sanitize_output_tags(
         output, image_count, video_count, audio_total
     )
+
+    # 6.55 生成失控/退化重复截断（只砍失控尾巴，不改正文、不限句数）
+    output, runaway_cut = truncate_runaway_generation(output)
+    if runaway_cut:
+        print(f"[{label}] 检测到生成失控（超长无标点段），已截断尾部 {runaway_cut} 字符")
+        logger.warning(f"Runaway generation truncated at char {runaway_cut}")
+    output, repeat_cut = truncate_degenerate_repetition(output)
+    if repeat_cut:
+        print(f"[{label}] 检测到退化重复，已截断尾部 {repeat_cut} 字符（保留首次出现内容）")
+        logger.warning(f"Degenerate repetition truncated at char {repeat_cut}")
 
     # 6.6 确定性强制音色绑定（用户显式声明优先于 LLM 输出）
     if explicit_bindings:

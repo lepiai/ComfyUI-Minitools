@@ -3,3 +3,10 @@ Pillow==11.1.0
 numpy==2.2.3
 requests==2.32.3
 opencc-python-reimplemented==0.1.7
+# 以下为 1.4.1 新增节点（抠图/去背景、音频裁剪、Whisper ASR、H3 Studio）所需依赖
+openai-whisper==20250625
+scikit-learn==1.9.1
+scipy==1.18.1
+opencv-python==5.0.0.93
+av==18.1.0
+# torchaudio 随 ComfyUI 的 torch 一起提供，通常无需单独安装；切勿随意 pip 覆盖 CUDA 版 torch

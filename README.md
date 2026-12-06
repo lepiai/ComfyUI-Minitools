@@ -3,7 +3,7 @@ comfyui小工具集，避免节点冗余，看有没时间持续更新吧~
 
 安装方法：
 
-git clone命令克隆本项目，即可完成所有节点的安装。
+git clone命令克隆本项目，然后用 ComfyUI 自带的 Python 执行 `python -m pip install -r requirements.txt` 安装依赖（Whisper ASR、抠图/去背景等节点需要额外依赖）。
 
 1、color2rgb 用于配合[comfyui layer style](https://github.com/chflame163/ComfyUI_LayerStyle)中颜色选择器节点，转换成RGB，且分别输出R、G、B值
 ![image](https://github.com/vxinhao/comfyui-minitools/assets/50534209/87b18e32-b7f8-4c5a-a4d5-f8166943e68e)
